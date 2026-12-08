@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import os
 import threading
 import time
@@ -13,8 +12,7 @@ from uuid import uuid4
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from starlette.requests import Request
-from starlette.responses import JSONResponse
+from wxr_agent.mcp_http import BearerTokenMiddleware
 
 from weather_desk.cartography import PROJECTIONS
 from weather_desk.data import DATA, MODEL_FIELDS
@@ -186,31 +184,6 @@ def control_weather_desk(request: str) -> str:
         "confirms the exact proposal; then pass its proposal_id and confirmed=true.\n\n"
         f"User request: {request}"
     )
-
-
-class BearerTokenMiddleware:
-    """Require a dedicated shared bearer token on every MCP HTTP request."""
-
-    def __init__(self, app, token: str):
-        self.app = app
-        self.token = token
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        request = Request(scope, receive=receive)
-        auth = request.headers.get("authorization", "")
-        supplied = auth[7:] if auth.lower().startswith("bearer ") else ""
-        if len(self.token) < 32:
-            response = JSONResponse({"error": "MCP token is not configured"}, status_code=503)
-            await response(scope, receive, send)
-            return
-        if not hmac.compare_digest(supplied, self.token):
-            response = JSONResponse({"error": "unauthorized"}, status_code=401)
-            await response(scope, receive, send)
-            return
-        await self.app(scope, receive, send)
 
 
 def create_app(token: str | None = None) -> Callable:
