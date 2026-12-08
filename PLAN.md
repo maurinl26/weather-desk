@@ -1,4 +1,4 @@
-# Weather Desk — plan d'intégration
+# Weather Desk - plan d'intégration
 
 > **Note de statut :** ce document est une cartographie exploratoire des briques Galerne/Karpos, pas la spécification produit courante. Pour le périmètre, les contrats et l'ordre actuels, voir [docs/PRODUCT_SPEC.md](docs/PRODUCT_SPEC.md). La première cible est l'écran du Mac mini; Open-Meteo est écarté et l'intégration Galerne Routing vient en dernier.
 
@@ -77,15 +77,15 @@ Le prompt doit agir sur l'analyse courante, jamais sur un contexte implicite. Le
 
 ### Outils de lecture/calcul
 
-- `list_frames(zone, time_window, product)` — liste les images et champs disponibles ;
-- `get_frame(frame_id)` — métadonnées et URI autorisée ;
-- `compare_models(zone, valid_time, variables, models)` — différences et accord entre modèles ;
-- `get_observations(zone, window, variables)` — stations et contrôles qualité ;
-- `get_satellite_context(zone, time_window, channels)` — séquence vapeur d'eau/IR ;
-- `compute_indicator(indicator, zone, window, parameters)` — indice déterministe versionné ;
-- `summarize_situation(analysis_id)` — synthèse factuelle des couches et annotations ;
-- `draft_bulletin(analysis_id, audience, language)` — brouillon ancré sur les faits ;
-- `check_bulletin(bulletin_id)` — contrôle des chiffres, unités, provenance et limites.
+- `list_frames(zone, time_window, product)` - liste les images et champs disponibles ;
+- `get_frame(frame_id)` - métadonnées et URI autorisée ;
+- `compare_models(zone, valid_time, variables, models)` - différences et accord entre modèles ;
+- `get_observations(zone, window, variables)` - stations et contrôles qualité ;
+- `get_satellite_context(zone, time_window, channels)` - séquence vapeur d'eau/IR ;
+- `compute_indicator(indicator, zone, window, parameters)` - indice déterministe versionné ;
+- `summarize_situation(analysis_id)` - synthèse factuelle des couches et annotations ;
+- `draft_bulletin(analysis_id, audience, language)` - brouillon ancré sur les faits ;
+- `check_bulletin(bulletin_id)` - contrôle des chiffres, unités, provenance et limites.
 
 ### Mutations soumises à validation
 
@@ -116,7 +116,7 @@ sur l'ouest de la Bretagne. Ne publie rien.
 
 ## Phasage
 
-### P0 — application visible
+### P0 - application visible
 
 - [x] application Panel + Bokeh, une analyse isolée par session ;
 - [x] deux images affichables ;
@@ -125,14 +125,14 @@ sur l'ouest de la Bretagne. Ne publie rien.
 - [x] exporter les annotations GeoJSON et un manifeste JSON indépendant ;
 - [x] archive ZIP avec bulletin, tracés, images locales normalisées et checksums ;
 - [x] distinguer `source`, `run`, `valid_time` et `checksum` (métadonnées manuelles) ;
-- [ ] sauvegarde automatique et restauration de session ;
+- [x] sauvegarde automatique et restauration de session (SQLiteWorkspaceRepository partagé, persistance atomique par commande, relu au chargement — vérifié 08/12) ;
 - [x] géoréférencement des couches EUMETSAT/IFS et superposition des tracés ;
 - [ ] géoréférencement des images importées manuellement ;
 - [ ] symboles conventionnels des fronts.
 
 Le moteur d’export est dans `weather_desk/analysis.py`, sans dépendance Panel. Les connecteurs EUMETView et IFS sont implémentés dans `weather_desk/data.py`. Les prompts et la persistance des analyses ne le sont pas encore. Les URL distantes sont affichées par le navigateur et ne sont ni archivées ni vérifiées par checksum.
 
-### P1 — sources réelles
+### P1 - sources réelles
 
 - [x] EUMETView/WMS WV6.2, catalogue temporel, EPSG:3857 et animation préchargée ;
 - [ ] adapter EUMDAC/Data Store pour les artefacts numériques ;
@@ -143,7 +143,7 @@ Le moteur d’export est dans `weather_desk/analysis.py`, sans dépendance Panel
 - [ ] animation des échéances IFS (changement manuel avec cache disponible) ;
 - [ ] surveillance continue des retards fournisseurs.
 
-### P2 — analyse et bulletin
+### P2 - analyse et bulletin
 
 - [ ] extraire cartes/figures pures de Karpos ;
 - [ ] afficher comparaison modèle-observation ;
@@ -151,7 +151,7 @@ Le moteur d’export est dans `weather_desk/analysis.py`, sans dépendance Panel
 - [ ] ajouter validation des chiffres et unités ;
 - [ ] publier un bulletin uniquement après validation humaine.
 
-### P3 — prompts et Hermes
+### P3 - prompts et Hermes
 
 - [ ] créer un skill `weather_desk` dans karpOS ;
 - [ ] exposer les outils read-only ci-dessus ;
@@ -160,11 +160,11 @@ Le moteur d’export est dans `weather_desk/analysis.py`, sans dépendance Panel
 - [ ] journaliser modèle, tokens, tools, latence et artefacts ;
 - [ ] ajouter une inbox de mutations proposées.
 
-### P4 — supervision
+### P4 - supervision
 
+- [x] alerte de données périmées (`scripts/check_freshness.py`, 08/12/2026) : vérifie IFS/houle/satellite contre un seuil, exit 1 + message explicite si périmé ou injoignable ; plist launchd `deploy/mac-mini/pro.galerne.weather-desk-freshness.plist` (toutes les 30 min). **Écart restant** : le script log l'anomalie, il ne la pousse encore vers aucun canal (pas d'iMessage/Slack) — à brancher si une alerte purement loggée s'avère insuffisante en usage réel.
 - [ ] brancher `publish-runner` pour les acquisitions ;
 - [ ] exporter les métriques vers Grafana ;
-- [ ] ajouter alerte de données périmées ;
 - [ ] tester restauration des annotations et bulletins ;
 - [ ] documenter la procédure de reprise Mac mini.
 
