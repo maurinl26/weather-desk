@@ -18,7 +18,7 @@ SCHEMA_VERSION = 3
 MAX_PANELS = 6
 _SLUG = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
 _LAYOUTS = {"auto", "1", "2-horizontal", "2-vertical", "4", "6"}
-_FIELDS = {"msl", "gh500", "t2m", "tp", "wind10m"}
+_FIELDS = {"msl", "gh500", "t2m", "tp", "wind10m", "gust10m"}
 _PROJECTIONS = {"mercator", "lambert", "stereopolar"}
 
 

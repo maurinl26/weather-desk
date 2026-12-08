@@ -86,6 +86,11 @@ MODEL_FIELDS = {
     "wind10m": FieldSpec(
         "wind10m", "Vent à 10 m", ("10u", "10v"), "sfc", None, "m/s", 2, color="#a29bfe"
     ),
+    # Scalaire sans direction (max depuis le post-traitement précédent) :
+    # isolignes comme t2m/tp, pas de flèches — contrairement au vent vectoriel.
+    "gust10m": FieldSpec(
+        "gust10m", "Rafales à 10 m", ("10fg",), "sfc", None, "m/s", 5, color="#f39c12"
+    ),
 }
 
 # Houle (ECMWF HRES wave, stream="wave") — catalogue séparé de MODEL_FIELDS :
@@ -424,6 +429,7 @@ def decode_field(content: bytes, parameter: str, run: str, step: int):
             "tp": {"m"},
             "10u": {"m s**-1", "m s-1"},
             "10v": {"m s**-1", "m s-1"},
+            "10fg": {"m s**-1", "m s-1"},
             "swh": {"m"},
             "mwd": {"Degree true", "deg", "degrees"},
             "mwp": {"s"},
@@ -458,6 +464,47 @@ def decode_field(content: bytes, parameter: str, run: str, step: int):
         ec.codes_release(handle)
 
 
+# Flèches de vent : la grille IFS 0,25° est trop dense pour un rendu lisible,
+# on sous-échantillonne (8 × 0,25° = un vecteur tous les 2°, ~31 × 23 points
+# sur le domaine Atlantique/Europe). La longueur de flèche croît avec la force
+# (WIND_ARROW_SCALE mètres projetés par m/s : 15 m/s ≈ 300 km, ~4 % du domaine).
+WIND_VECTOR_STRIDE = 8
+WIND_ARROW_SCALE = 20_000
+
+
+def wind_vectors(
+    lon, lat, east, north, stride: int = WIND_VECTOR_STRIDE
+) -> dict:
+    """Downsample u/v wind components into map-ready arrow segments.
+
+    Coordinates use the same Mercator metres as contours(). Each arrow points
+    where the wind blows (tip = base + u/v × WIND_ARROW_SCALE), `speed` keeps
+    the magnitude and `direction` the meteorological convention (degrees from
+    which the wind blows, clockwise from north).
+    """
+    east, north = np.asarray(east), np.asarray(north)
+    if east.shape != north.shape or east.ndim != 2:
+        raise ValueError("Composantes de vent u/v incohérentes.")
+    if lon.size != east.shape[1] or lat.size != east.shape[0]:
+        raise ValueError("Grille de vent incohérente avec ses coordonnées.")
+    if not isinstance(stride, int) or isinstance(stride, bool) or stride < 1:
+        raise ValueError("Le pas de sous-échantillonnage doit être un entier positif.")
+    x = EARTH_RADIUS * np.deg2rad(lon[::stride])
+    y = EARTH_RADIUS * np.log(np.tan(np.pi / 4 + np.deg2rad(lat[::stride]) / 2))
+    u, v = east[::stride, ::stride], north[::stride, ::stride]
+    xx, yy = np.meshgrid(x, y)
+    speed = np.hypot(u, v)
+    direction = (270.0 - np.rad2deg(np.arctan2(v, u))) % 360.0
+    return {
+        "x0": xx.ravel().tolist(),
+        "y0": yy.ravel().tolist(),
+        "x1": (xx + u * WIND_ARROW_SCALE).ravel().tolist(),
+        "y1": (yy + v * WIND_ARROW_SCALE).ravel().tolist(),
+        "speed": speed.ravel().tolist(),
+        "direction": direction.ravel().tolist(),
+    }
+
+
 def contours(lon, lat, values, interval: float) -> dict:
     x = EARTH_RADIUS * np.deg2rad(lon)
     y = EARTH_RADIUS * np.log(np.tan(np.pi / 4 + np.deg2rad(lat) / 2))
@@ -481,6 +528,7 @@ class ModelFrame:
     gh: dict
     gribs: dict[str, bytes]
     fields: dict[str, dict] | None = None
+    wind: dict | None = None
 
     def metadata(self):
         field_metadata = {
@@ -669,12 +717,16 @@ class WeatherData:
             decoded[parameter] = (lon, lat, values)
 
         fields = {}
+        wind = None
         for field_id in selected_fields:
             spec = MODEL_FIELDS[field_id]
             if field_id == "wind10m":
                 east, north = (decoded[parameter][2] for parameter in spec.parameters)
                 values = np.hypot(east, north)
                 lon, lat = decoded[spec.parameters[0]][:2]
+                # La magnitude garde ses isolignes ; la direction est conservée
+                # sous forme de vecteurs sous-échantillonnés pour les flèches.
+                wind = wind_vectors(lon, lat, east, north)
             else:
                 lon, lat, values = decoded[spec.parameters[0]]
             fields[field_id] = contours(lon, lat, values, spec.interval)
@@ -685,6 +737,7 @@ class WeatherData:
             fields.get("gh500", {"xs": [], "ys": [], "level": []}),
             gribs,
             fields,
+            wind,
         )
 
     @lru_cache(maxsize=16)
