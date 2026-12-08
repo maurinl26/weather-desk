@@ -1,4 +1,5 @@
 import json
+import math
 from concurrent.futures import Future
 from io import BytesIO
 from types import SimpleNamespace
@@ -184,6 +185,113 @@ def test_additional_ifs_fields_are_converted_to_display_units(parameter, expecte
     lon, lat, values = decode_field(make_grib(parameter), parameter, "2026-09-30T06:00:00Z", 6)
     assert lon[0] == -35 and lat[0] == 25
     assert values[0, 0] == pytest.approx(expected, abs=0.02)
+
+
+def _wind_grid():
+    lon, lat, east = decode_field(make_grib("10u"), "10u", "2026-09-30T06:00:00Z", 6)
+    _, _, north = decode_field(make_grib("10v"), "10v", "2026-09-30T06:00:00Z", 6)
+    return lon, lat, east, north
+
+
+def test_wind_vectors_keep_direction_speed_and_downsample_grids():
+    from weather_desk.data import WIND_ARROW_SCALE, wind_vectors
+
+    lon, lat, east, north = _wind_grid()
+    vectors = wind_vectors(lon, lat, east, north, stride=8)
+    # Grille 17 × 10 sous-échantillonnée au pas 8 → 3 longitudes × 2 latitudes.
+    assert len(vectors["x0"]) == 6
+    for x0, y0, x1, y1, speed, direction in zip(
+        vectors["x0"],
+        vectors["y0"],
+        vectors["x1"],
+        vectors["y1"],
+        vectors["speed"],
+        vectors["direction"],
+        strict=True,
+    ):
+        # u = 4 m/s, v = 3 m/s : la flèche pointe vers le nord-est…
+        assert x1 > x0
+        assert y1 > y0
+        assert (x1 - x0) == pytest.approx(4 * WIND_ARROW_SCALE)
+        assert (y1 - y0) == pytest.approx(3 * WIND_ARROW_SCALE)
+        # …avec la magnitude conservée…
+        assert speed == pytest.approx(5.0)
+        # …et la direction météorologique « d'où souffle le vent » (sud-ouest).
+        assert direction == pytest.approx(270 - math.degrees(math.atan2(3, 4)), abs=0.05)
+    with pytest.raises(ValueError, match="sous-échantillonnage"):
+        wind_vectors(lon, lat, east, north, stride=0)
+
+
+def test_wind_vectors_default_stride_is_two_degrees_on_quarter_degree_grid():
+    from weather_desk.data import wind_vectors
+
+    lon = np.arange(-35.0, 45.0 + 0.25, 0.25)
+    lat = np.arange(25.0, 70.0 + 0.25, 0.25)
+    east = np.full((lat.size, lon.size), 5.0)
+    north = np.full((lat.size, lon.size), 0.0)
+    vectors = wind_vectors(lon, lat, east, north)
+    expected = len(range(0, lon.size, 8)) * len(range(0, lat.size, 8))
+    assert len(vectors["x0"]) == expected
+    # Vent purement d'est : flèches horizontales vers l'est.
+    for x0, x1, direction in zip(vectors["x0"], vectors["x1"], vectors["direction"], strict=True):
+        assert x1 > x0
+        assert direction == pytest.approx(270.0)
+
+
+def test_model_wind_vectors_are_rendered_reprojected_and_toggled():
+    from weather_desk.data import wind_vectors
+
+    lon, lat, east, north = _wind_grid()
+    vectors = wind_vectors(lon, lat, east, north, stride=8)
+    empty = {"xs": [], "ys": [], "level": []}
+    frame = ModelFrame(
+        "2026-09-30T06:00:00Z",
+        6,
+        empty,
+        empty,
+        {"10u": b"grib-u", "10v": b"grib-v"},
+        {"wind10m": {"xs": [[0, 10]], "ys": [[0, 20]], "level": [5]}},
+        vectors,
+    )
+    desk = WeatherDesk()
+    desk.live.apply_model(frame)
+
+    data = desk.live.wind_data.data
+    assert len(data["x0"]) == 6
+    assert all(x1 > x0 for x0, x1 in zip(data["x0"], data["x1"], strict=True))
+    # Tête triangulaire alignée sur le segment projeté (le triangle Bokeh
+    # pointe vers le haut à angle nul, d'où le −π/2).
+    for x0, y0, x1, y1, angle in zip(
+        data["x0"], data["y0"], data["x1"], data["y1"], data["angle"], strict=True
+    ):
+        assert angle == pytest.approx(math.atan2(y1 - y0, x1 - x0) - math.pi / 2)
+
+    # Les flèches suivent la case « Vent à 10 m » du panneau de couches, au
+    # même titre que les isolignes : la visibilité est resynchronisée quand
+    # la sélection est appliquée (rechargement du modèle).
+    assert all(not renderer.visible for renderer in desk.live.wind_renderers)
+    desk.live.model_fields.value = ["wind10m"]
+    desk.live.apply_model(frame)
+    assert all(renderer.visible for renderer in desk.live.wind_renderers)
+
+    # Changement de projection : les extrémités sont reprojetées, pas copiées.
+    before = (list(data["x0"]), list(data["y0"]))
+    desk.live.set_projection("lambert")
+    after = desk.live.wind_data.data
+    assert len(after["x0"]) == 6
+    assert after["x0"] != before[0]
+    assert after["y0"] != before[1]
+    # Le vent reste exporté dans l'artefact contours (coordonnées EPSG:3857).
+    artifacts = desk.live.artifacts()
+    exported = json.loads(artifacts["live/ifs-contours.json"])
+    assert exported["wind_vectors"]["x0"] == vectors["x0"]
+
+
+def test_model_without_wind_keeps_the_vector_layer_empty():
+    desk = WeatherDesk()
+    desk.live.apply_model(model_fixture())
+    data = desk.live.wind_data.data
+    assert all(not values for values in data.values())
 
 
 def test_live_frames_keep_drawings_and_view_and_export_actual_displayed_data():

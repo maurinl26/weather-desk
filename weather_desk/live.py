@@ -6,11 +6,12 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
+import numpy as np
 import panel as pn
 from bokeh.models import CDSView, ColumnDataSource, HoverTool, IndexFilter
 
 from weather_desk.analysis import json_bytes
-from weather_desk.cartography import PROJECTIONS, reproject_lines, warp_rgba
+from weather_desk.cartography import PROJECTIONS, reproject_lines, transformer, warp_rgba
 from weather_desk.data import (
     DATA,
     MODEL_FIELDS,
@@ -100,6 +101,11 @@ class LiveLayers:
             field_id: ColumnDataSource(dict(xs=[], ys=[], level=[]), name=f"ifs_{field_id}")
             for field_id in MODEL_FIELDS
         }
+        self.wind_data = ColumnDataSource(
+            dict(x0=[], y0=[], x1=[], y1=[], angle=[], speed=[], direction=[]),
+            name="ifs_wind_vectors",
+        )
+        self.wind_renderers = []
         self.msl_data = self.field_data["msl"]
         self.gh_data = self.field_data["gh500"]
         self.sat_renderers = []
@@ -141,6 +147,36 @@ class LiveLayers:
                     )
                 )
                 self.field_renderers[field_id].append(renderer)
+            # Flèches de vent : segments orientés pointant vers où souffle le
+            # vent, longueur proportionnelle à la force, tête triangulaire.
+            wind_color = MODEL_FIELDS["wind10m"].color
+            shaft = plot.segment(
+                x0="x0",
+                y0="y0",
+                x1="x1",
+                y1="y1",
+                source=self.wind_data,
+                line_color=wind_color,
+                line_width=1.4,
+            )
+            head = plot.scatter(
+                "x1",
+                "y1",
+                source=self.wind_data,
+                marker="triangle",
+                size=7,
+                angle="angle",
+                angle_units="rad",
+                line_color=None,
+                fill_color=wind_color,
+            )
+            plot.add_tools(
+                HoverTool(
+                    renderers=[shaft],
+                    tooltips=[("Vent à 10 m", "@speed m/s · @direction °")],
+                )
+            )
+            self.wind_renderers.extend((shaft, head))
             self.sat_renderers.append(sat_renderer)
         # Keep the first renderer attributes for callers that inspect the original single map.
         self.sat_renderer = self.sat_renderers[0]
@@ -547,6 +583,32 @@ class LiveLayers:
             data = fields.get(field_id, {"xs": [], "ys": [], "level": []})
             xs, ys = reproject_lines(data["xs"], data["ys"], self.projection)
             source.data = {**data, "xs": xs, "ys": ys}
+        wind = self.model.wind if self.model is not None else None
+        if wind:
+            convert = transformer(self.projection)
+            x0, y0 = convert(np.array(wind["x0"]), np.array(wind["y0"]))
+            x1, y1 = convert(np.array(wind["x1"]), np.array(wind["y1"]))
+            # La reprojection peut rejeter des points hors du cône de projection.
+            valid = np.isfinite(x0) & np.isfinite(y0) & np.isfinite(x1) & np.isfinite(y1)
+            x0, y0, x1, y1 = (values[valid] for values in (x0, y0, x1, y1))
+            speed = [v for v, keep in zip(wind["speed"], valid, strict=True) if keep]
+            direction = [v for v, keep in zip(wind["direction"], valid, strict=True) if keep]
+            # Le triangle Bokeh pointe vers le haut à angle nul : on aligne la
+            # tête sur le segment projeté (repère cartésien, sens anti-horaire).
+            angle = np.arctan2(y1 - y0, x1 - x0) - np.pi / 2
+            self.wind_data.data = {
+                "x0": x0.tolist(),
+                "y0": y0.tolist(),
+                "x1": x1.tolist(),
+                "y1": y1.tolist(),
+                "angle": angle.tolist(),
+                "speed": speed,
+                "direction": direction,
+            }
+        else:
+            self.wind_data.data = dict(
+                x0=[], y0=[], x1=[], y1=[], angle=[], speed=[], direction=[]
+            )
 
     def selected_satellite(self):
         if not self.satellites:
@@ -585,6 +647,10 @@ class LiveLayers:
         for field_id, renderers in self.field_renderers.items():
             for renderer in renderers:
                 renderer.visible = field_id in selected
+        # Les flèches de direction partagent la case « Vent à 10 m ».
+        wind_visible = "wind10m" in selected
+        for renderer in self.wind_renderers:
+            renderer.visible = wind_visible
 
     def _context_changed(self):
         satellite = self.selected_satellite()
@@ -685,6 +751,7 @@ class LiveLayers:
                 {
                     "crs": "EPSG:3857",
                     "fields": self.model.fields or {"msl": self.model.msl, "gh500": self.model.gh},
+                    "wind_vectors": self.model.wind,
                 }
             )
         return result
