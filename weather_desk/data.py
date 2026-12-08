@@ -86,6 +86,11 @@ MODEL_FIELDS = {
     "wind10m": FieldSpec(
         "wind10m", "Vent à 10 m", ("10u", "10v"), "sfc", None, "m/s", 2, color="#a29bfe"
     ),
+    # Scalaire sans direction (max depuis le post-traitement précédent) :
+    # isolignes comme t2m/tp, pas de flèches — contrairement au vent vectoriel.
+    "gust10m": FieldSpec(
+        "gust10m", "Rafales à 10 m", ("10fg",), "sfc", None, "m/s", 5, color="#f39c12"
+    ),
 }
 
 # Houle (ECMWF HRES wave, stream="wave") — catalogue séparé de MODEL_FIELDS :
@@ -424,6 +429,7 @@ def decode_field(content: bytes, parameter: str, run: str, step: int):
             "tp": {"m"},
             "10u": {"m s**-1", "m s-1"},
             "10v": {"m s**-1", "m s-1"},
+            "10fg": {"m s**-1", "m s-1"},
             "swh": {"m"},
             "mwd": {"Degree true", "deg", "degrees"},
             "mwp": {"s"},

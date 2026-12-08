@@ -23,6 +23,7 @@ from weather_desk.data import (
     satellite_times,
 )
 from weather_desk.ui import WeatherDesk
+from weather_desk.workspace import _FIELDS as _WORKSPACE_FIELDS
 
 
 def satellite_fixture(stamp="2026-09-30T12:00:00Z"):
@@ -158,7 +159,7 @@ def make_grib(parameter):
             ec.codes_set(handle, "level", 500)
         ec.codes_set(handle, "shortName", parameter)
         # Global coordinates wrap through Greenwich. Each row has a recognisable value.
-        bases = {"msl": 100000, "gh": 5500, "2t": 280, "tp": 0.025, "10u": 4, "10v": 3}
+        bases = {"msl": 100000, "gh": 5500, "2t": 280, "tp": 0.025, "10u": 4, "10v": 3, "10fg": 12}
         offset = np.arange(10) * 100 if parameter in {"msl", "gh"} else np.zeros(10)
         ec.codes_set_values(handle, np.repeat(offset + bases[parameter], 72))
         return ec.codes_get_message(handle)
@@ -179,7 +180,7 @@ def test_grib_run_units_latitude_and_wrapped_longitude(parameter, expected):
 
 @pytest.mark.parametrize(
     "parameter,expected",
-    [("2t", 6.85), ("tp", 25), ("10u", 4), ("10v", 3)],
+    [("2t", 6.85), ("tp", 25), ("10u", 4), ("10v", 3), ("10fg", 12)],
 )
 def test_additional_ifs_fields_are_converted_to_display_units(parameter, expected):
     lon, lat, values = decode_field(make_grib(parameter), parameter, "2026-09-30T06:00:00Z", 6)
@@ -292,6 +293,40 @@ def test_model_without_wind_keeps_the_vector_layer_empty():
     desk.live.apply_model(model_fixture())
     data = desk.live.wind_data.data
     assert all(not values for values in data.values())
+
+
+def test_model_gusts_render_as_isolines_and_toggle():
+    """Rafales : scalaire sans direction → isolignes (pas de flèches), calqué
+    sur le rendu générique des champs msl/t2m/tp, y compris le panneau de couches."""
+    empty = {"xs": [], "ys": [], "level": []}
+    frame = ModelFrame(
+        "2026-09-30T06:00:00Z",
+        6,
+        empty,
+        empty,
+        {"10fg": b"grib-fg"},
+        {"gust10m": {"xs": [[0, 10]], "ys": [[0, 20]], "level": [15]}},
+        None,
+    )
+    desk = WeatherDesk()
+    # Le champ apparaît dans le panneau de couches et reste sélectionnable
+    # dans un panneau sauvegardé (workspace._FIELDS).
+    assert "gust10m" in desk.live.model_fields.options.values()
+    assert "gust10m" in _WORKSPACE_FIELDS
+
+    desk.live.apply_model(frame)
+    data = desk.live.field_data["gust10m"].data
+    assert len(data["xs"]) == 1 and data["level"] == [15.0]
+    # Hors sélection : isolignes masquées, comme les autres champs.
+    assert all(not renderer.visible for renderer in desk.live.field_renderers["gust10m"])
+    # Le vent vectoriel n'est pas affecté par l'ajout des rafales.
+    assert all(not values for values in desk.live.wind_data.data.values())
+
+    desk.live.model_fields.value = ["gust10m"]
+    desk.live.apply_model(frame)
+    assert all(renderer.visible for renderer in desk.live.field_renderers["gust10m"])
+    # Les autres champs suivent leur case respective, rien n'est forcé.
+    assert all(not renderer.visible for renderer in desk.live.field_renderers["msl"])
 
 
 def test_live_frames_keep_drawings_and_view_and_export_actual_displayed_data():
