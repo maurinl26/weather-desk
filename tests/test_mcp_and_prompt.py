@@ -32,7 +32,9 @@ def test_bulletin_editor_uses_a_map_panel_height():
     desk = WeatherDesk()
     # Le bulletin vit dans un drawer latéral droit (FloatPanel), pas dans la
     # colonne principale : la carte garde toute la hauteur visible.
-    assert not any(isinstance(card, pn.Card) and card.title == "Bulletin" for card in desk.view.main)
+    assert not any(
+        isinstance(card, pn.Card) and card.title == "Bulletin" for card in desk.view.main
+    )
     assert desk.bulletin_panel.position == "right-top"
     assert not desk.bulletin_panel.visible
     # Le formulaire contient tous les champs du bulletin.

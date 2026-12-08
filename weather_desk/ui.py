@@ -218,23 +218,55 @@ class WeatherDesk:
         self.land_fill_renderers = []
         self.maps = [self._make_map(index + 1) for index in range(6)]
         self.map = self.maps[0]
-        self.live = LiveLayers(self.maps, self.refresh, projection=self.projection)
-        self.live.reference_time = self.fields["valid_time"].value
-        self.live.model_fields.param.watch(self._panel_fields_changed, "value")
-        self.live.sat_product.param.watch(self._panel_product_changed, "value")
-        self.live.run.param.watch(self._panel_model_selection_changed, "value")
-        self.live.step.param.watch(self._panel_model_selection_changed, "value_throttled")
+        # Chaque panneau a son propre chargeur, sa propre source satellite et
+        # ses propres champs : un échec ou un choix sur l'un n'impacte pas les
+        # autres (spec « Workspace et panneaux »).
+        self.live_panels = [
+            LiveLayers(self.maps[index], self.refresh, projection=self.projection)
+            for index in range(6)
+        ]
+        self.live = self.live_panels[0]
+        self._started_panels: set[int] = set()
+        self._session_started = False
+        for live in self.live_panels:
+            live.reference_time = self.fields["valid_time"].value
+        for index, live in enumerate(self.live_panels):
+            live.model_fields.param.watch(
+                lambda event, i=index: self._panel_fields_changed(event, i), "value"
+            )
+            live.sat_product.param.watch(
+                lambda event, i=index: self._panel_product_changed(event, i), "value"
+            )
+            live.run.param.watch(
+                lambda event, i=index: self._panel_model_selection_changed(event, i), "value"
+            )
+            live.step.param.watch(
+                lambda event, i=index: self._panel_model_selection_changed(event, i),
+                "value_throttled",
+            )
         if self.workspace_state:
             self._restore_annotations(self.workspace_state.annotations)
         self.fields["valid_time"].param.watch(self._reference_time_changed, "value")
         for plot, renderer in zip(self.maps, self.land_fill_renderers, strict=True):
             plot.renderers.remove(renderer)
             plot.renderers.insert(1, renderer)
-        self.live.projection_control.param.watch(self._projection_changed, "value")
+        self._setting_projection = False
+        for live in self.live_panels:
+            live.projection_control.param.watch(self._projection_changed, "value")
+        # ── Caméras : synchronisées par défaut, déliables, resynchronisables ──
+        # Chaque carte a ses propres Range1d ; la synchronisation propage le
+        # mouvement du panneau modifié vers tous les autres.
+        self.camera_sync = self.workspace_state.camera_sync if self.workspace_state else True
+        self._propagating_camera = False
         self._camera_dirty = False
-        for prop in ("start", "end"):
-            self.map_x_range.on_change(prop, self._camera_changed)
-            self.map_y_range.on_change(prop, self._camera_changed)
+        for index, plot in enumerate(self.maps):
+            for prop in ("start", "end"):
+                plot.x_range.on_change(
+                    prop, lambda attr, old, new, i=index: self._camera_changed(i)
+                )
+                plot.y_range.on_change(
+                    prop, lambda attr, old, new, i=index: self._camera_changed(i)
+                )
         if self.workspace_state:
             self._apply_camera(self.workspace_state.camera)
         self.layout = pn.widgets.Select(
@@ -256,6 +288,25 @@ class WeatherDesk:
         initial_count = len(self.workspace_state.panels) if self.workspace_state else 1
         self._apply_layout(self.layout.value, initial_count)
         self.layout.param.watch(self._layout_changed, "value")
+        # ── Contrôle « panneau actif » : les couches/champs configurés dans la
+        # barre latérale s'appliquent au panneau sélectionné, pas à tous. ──
+        self.active_panel = pn.widgets.Select(
+            label="Panneau configuré",
+            options={f"Panneau {i + 1}": i for i in range(len(self.map_grid.objects))},
+            value=0,
+        )
+        self.panel_controls = pn.Column(sizing_mode="stretch_width")
+        self._show_active_panel_controls()
+        self.active_panel.param.watch(self._active_panel_changed, "value")
+        # ── Caméra : synchronisée par défaut, déliaison et resynchronisation. ──
+        self.camera_sync_toggle = pn.widgets.Checkbox(
+            label="Caméras synchronisées", value=self.camera_sync
+        )
+        self.resync_camera_button = pn.widgets.Button(
+            label="Resynchroniser les caméras", color="light"
+        )
+        self.camera_sync_toggle.param.watch(self._camera_sync_toggled, "value")
+        self.resync_camera_button.on_click(self._resync_cameras)
         self.status = pn.pane.Alert("", alert_type="info")
         self.reload_conflict_button = pn.widgets.Button(
             label="Recharger la version enregistrée", color="warning", visible=False
@@ -379,7 +430,16 @@ class WeatherDesk:
             sidebar=[
                 self.prompt_bar,
                 pn.Accordion(
-                    ("Panneaux et couches", pn.Column(self.layout, self.live.controls)),
+                    (
+                        "Panneaux et couches",
+                        pn.Column(
+                            self.layout,
+                            self.active_panel,
+                            self.panel_controls,
+                            self.camera_sync_toggle,
+                            self.resync_camera_button,
+                        ),
+                    ),
                     (
                         "Analyse",
                         pn.Column(
@@ -463,8 +523,11 @@ class WeatherDesk:
         self.status_panel_button = pn.widgets.Button(
             label="État des sources", button_type="light", width=170
         )
+        # Le journal d'état suit le panneau actif : chaque panneau a son propre
+        # chargement, sa provenance et ses erreurs (spec « Workspace et panneaux »).
+        self.status_panel_body = pn.Column(self.live_panels[0].time_status)
         self.status_panel = pn.FloatPanel(
-            self.live.time_status,
+            self.status_panel_body,
             name="État des sources",
             position="right-bottom",
             visible=False,
@@ -515,30 +578,44 @@ class WeatherDesk:
         # PWA : enregistrement du service worker (servi depuis /pwa/).
         self.view.config.js_files = {"pwa-sw-register": "/pwa/sw-register.js"}
         if self.workspace_state:
-            first_panel = self.workspace_state.panels[0]
-            self.live.current_product = first_panel.satellite_product or self.live.current_product
+            self._restore_panels(self.workspace_state)
+        self.refresh()
+
+    def _restore_panels(self, state):
+        """Applique la configuration persistée de chaque panneau à SON panneau."""
+        for index, panel in enumerate(state.panels[: len(self.live_panels)]):
+            live = self.live_panels[index]
+            live.current_product = panel.satellite_product or live.current_product
             preferred = (
-                (first_panel.model_run, first_panel.step_hours)
-                if first_panel.model_run is not None
-                else None
+                (panel.model_run, panel.step_hours) if panel.model_run is not None else None
             )
-            self.live.set_preferred_model_selection(preferred)
+            live.set_preferred_model_selection(preferred)
             self._syncing_workspace = True
             try:
-                self.live.model_fields.value = [
+                if (
+                    panel.satellite_product
+                    and panel.satellite_product in live.sat_product.options.values()
+                ):
+                    live.sat_product.value = panel.satellite_product
+                live.model_fields.value = [
                     field
-                    for field in first_panel.fields
-                    if field in self.live.model_fields.options.values()
+                    for field in panel.fields
+                    if field in live.model_fields.options.values()
                 ]
             finally:
                 self._syncing_workspace = False
-        self.refresh()
 
     def _make_map(self, index: int):
+        west, south, east, north = domain_bounds(self.projection)
+        if index == 1:
+            # La première carte expose les ranges historiques (map_x_range/map_y_range).
+            x_range, y_range = self.map_x_range, self.map_y_range
+        else:
+            x_range, y_range = Range1d(west, east), Range1d(south, north)
         plot = figure(
             title=f"Panneau {index}",
-            x_range=self.map_x_range,
-            y_range=self.map_y_range,
+            x_range=x_range,
+            y_range=y_range,
             x_axis_type=None,
             y_axis_type=None,
             height=640,
@@ -615,8 +692,15 @@ class WeatherDesk:
         return plot
 
     def _projection_changed(self, event):
-        if self._syncing_workspace:
+        if self._syncing_workspace or self._setting_projection:
             return
+        self._setting_projection = True
+        try:
+            for live in self.live_panels:
+                if live.projection_control is not event.obj:
+                    live.projection_control.value = event.new
+        finally:
+            self._setting_projection = False
         self._switch_projection(event.new, persist=True)
 
     def _switch_projection(self, projection, persist):
@@ -636,7 +720,8 @@ class WeatherDesk:
                 ys.append(list(y))
             layer["source"].data = {**data, "xs": xs, "ys": ys}
         self.projection = projection
-        self.live.set_projection(projection)
+        for live in self.live_panels:
+            live.set_projection(projection)
         land_xs, land_ys = land_lines(projection)
         for source in self.land_sources:
             source.data = dict(xs=land_xs, ys=land_ys)
@@ -666,6 +751,17 @@ class WeatherDesk:
             count, columns = counts[layout]
         self.map_grid.objects = self.map_panes[:count]
         self.map_grid.ncols = columns
+        options = {f"Panneau {i + 1}": i for i in range(count)}
+        if hasattr(self, "active_panel"):
+            self._syncing_workspace = True
+            try:
+                self.active_panel.options = options
+                if self.active_panel.value not in options.values():
+                    self.active_panel.value = 0
+            finally:
+                self._syncing_workspace = False
+        for index in range(count):
+            self._start_panel(index)
 
     def _layout_changed(self, event):
         layout = event.new
@@ -683,6 +779,45 @@ class WeatherDesk:
             self._apply_layout(layout, len(self.workspace_state.panels))
         except WorkspaceConflict as exc:
             self._mark_workspace_conflict(exc)
+
+    def _start_panel(self, index: int):
+        """Démarre le chargement d'un panneau devenu visible (une seule fois)."""
+        if index in self._started_panels or not self._session_started:
+            return
+        self._started_panels.add(index)
+        self.live_panels[index].start()
+
+    def _show_active_panel_controls(self):
+        index = int(self.active_panel.value or 0)
+        self.panel_controls.objects = [self.live_panels[index].controls]
+        if hasattr(self, "status_panel_body"):
+            self.status_panel_body.objects = [self.live_panels[index].time_status]
+
+    def _active_panel_changed(self, event):
+        if self._syncing_workspace:
+            return
+        self._show_active_panel_controls()
+
+    def _camera_sync_toggled(self, event):
+        if self._syncing_workspace:
+            return
+        self.camera_sync = bool(event.new)
+        if self.camera_sync:
+            self._sync_cameras_from(0)
+        if self.workspace_service is None:
+            return
+        try:
+            self.workspace_state = self.workspace_service.apply(
+                [{"op": "set_camera_sync", "enabled": bool(event.new)}],
+                expected_revision=self.workspace_state.revision,
+                workspace_id=self.workspace_state.workspace_id,
+            )
+        except WorkspaceConflict as exc:
+            self._mark_workspace_conflict(exc)
+
+    def _resync_cameras(self, event):
+        # Recentre toutes les caméras sur celle du panneau 1.
+        self._sync_cameras_from(0)
 
     def _refresh_analysis_options(self):
         states = self.workspace_service.list()
@@ -730,7 +865,7 @@ class WeatherDesk:
                 for source in self.sources
                 if source.normalized
             }
-            artifacts.update(self.live.artifacts())
+            artifacts.update(self._live_artifacts())
             self.workspace_service.create_edition(
                 edition_id=edition_id,
                 workspace_id=self.workspace_state.workspace_id,
@@ -854,37 +989,20 @@ class WeatherDesk:
             for key, value in (incoming.editorial or {}).items():
                 if key in self.fields:
                     self.fields[key].value = value
-            self.live.projection_control.value = incoming.projection
+            for live in self.live_panels:
+                live.projection_control.value = incoming.projection
+            self.camera_sync_toggle.value = incoming.camera_sync
         finally:
             self._syncing_workspace = False
+        self.camera_sync = incoming.camera_sync
         if projection_changed:
             self._set_projection(incoming.projection)
         if time_changed:
-            self.live.set_reference_time(incoming.reference_time)
+            for live in self.live_panels:
+                live.set_reference_time(incoming.reference_time)
         self._restore_annotations(incoming.annotations)
+        self._restore_panels(incoming)
         self._apply_layout(incoming.layout, len(incoming.panels))
-        if incoming.panels:
-            panel = incoming.panels[0]
-            self._syncing_workspace = True
-            try:
-                if panel.satellite_product:
-                    self.live.current_product = panel.satellite_product
-                preferred = (
-                    (panel.model_run, panel.step_hours) if panel.model_run is not None else None
-                )
-                self.live.set_preferred_model_selection(preferred)
-                if (
-                    panel.satellite_product
-                    and panel.satellite_product in self.live.sat_product.options.values()
-                ):
-                    self.live.sat_product.value = panel.satellite_product
-                self.live.model_fields.value = [
-                    field
-                    for field in panel.fields
-                    if field in self.live.model_fields.options.values()
-                ]
-            finally:
-                self._syncing_workspace = False
         self._apply_camera(incoming.camera)
 
     def _editor_changed(self):
@@ -919,27 +1037,35 @@ class WeatherDesk:
         except WorkspaceConflict as exc:
             self._mark_workspace_conflict(exc)
 
-    def _panel_fields_changed(self, event):
+    def _panel_fields_changed(self, event, index: int | None = None):
         if self._syncing_workspace or self.workspace_service is None:
             return
-        self._save_panel_changes({"fields": list(event.new)})
+        self._save_panel_changes({"fields": list(event.new)}, index)
 
-    def _panel_product_changed(self, event):
+    def _panel_product_changed(self, event, index: int | None = None):
         if self._syncing_workspace or self.workspace_service is None or not event.new:
             return
-        self._save_panel_changes({"satellite_product": event.new})
+        self._save_panel_changes({"satellite_product": event.new}, index)
 
-    def _panel_model_selection_changed(self, event):
-        if self._syncing_workspace or self.live._setting_controls or not self.live.run.value:
+    def _panel_model_selection_changed(self, event, index: int | None = None):
+        if index is None:
+            index = int(self.active_panel.value or 0)
+        live = self.live_panels[index]
+        if self._syncing_workspace or live._setting_controls or not live.run.value:
             return
-        step = event.new if event.obj is self.live.step else self.live.step.value
-        selection = (self.live.run.value, step)
-        self.live.preferred_model_selection = selection
-        self._save_panel_changes({"model_run": selection[0], "step_hours": selection[1]})
+        step = event.new if event.obj is live.step else live.step.value
+        selection = (live.run.value, step)
+        live.preferred_model_selection = selection
+        self._save_panel_changes({"model_run": selection[0], "step_hours": selection[1]}, index)
 
-    def _save_panel_changes(self, changes):
+    def _save_panel_changes(self, changes, index: int | None = None):
+        if index is None:
+            index = int(self.active_panel.value or 0)
         try:
-            panel = self.workspace_state.panels[0]
+            panels = self.workspace_state.panels
+            if index >= len(panels):
+                return
+            panel = panels[index]
             self.workspace_state = self.workspace_service.apply(
                 [{"op": "configure_panel", "panel_id": panel.panel_id, "changes": changes}],
                 expected_revision=self.workspace_state.revision,
@@ -1027,7 +1153,8 @@ class WeatherDesk:
                     expected_revision=self.workspace_state.revision,
                     workspace_id=self.workspace_state.workspace_id,
                 )
-            self.live.set_reference_time(resolved.requested_time)
+            for live in self.live_panels:
+                live.set_reference_time(resolved.requested_time)
         except WorkspaceConflict as exc:
             self._mark_workspace_conflict(exc)
         except ValueError as exc:
@@ -1035,11 +1162,34 @@ class WeatherDesk:
             self.status.object = str(exc)
             self.status.alert_type = "danger"
 
-    def _camera_changed(self, attr, old, new):
-        if not self._syncing_workspace:
+    def _camera_changed(self, index: int):
+        if self._propagating_camera:
+            return
+        if not self._syncing_workspace and (index == 0 or self.camera_sync):
             self._camera_dirty = self.workspace_service is not None
             if hasattr(self, "png_preview_button"):
                 self._invalidate_png_preview(None)
+        if self.camera_sync:
+            self._sync_cameras_from(index)
+
+    def _sync_cameras_from(self, index: int):
+        """Aligne toutes les caméras sur celle du panneau `index`."""
+        source = self.maps[index]
+        self._propagating_camera = True
+        try:
+            for other in self.maps:
+                if other is source:
+                    continue
+                other.x_range.start, other.x_range.end = (
+                    source.x_range.start,
+                    source.x_range.end,
+                )
+                other.y_range.start, other.y_range.end = (
+                    source.y_range.start,
+                    source.y_range.end,
+                )
+        finally:
+            self._propagating_camera = False
 
     def _camera_from_ranges(self):
         west, south = self.map_x_range.start, self.map_y_range.start
@@ -1088,12 +1238,19 @@ class WeatherDesk:
             )
         finally:
             self._syncing_workspace = False
+        # La caméra enregistrée s'applique à toutes les cartes, qu'elles soient
+        # encore liées ou non : la vue du panneau 1 reste la référence.
+        self._sync_cameras_from(0)
 
     def _set_projection(self, projection):
         self._switch_projection(projection, persist=False)
 
     def start(self):
-        self.live.start()
+        # Seuls les panneaux visibles chargent leurs données ; un panneau
+        # affiché plus tard démarre son chargement à ce moment-là.
+        self._session_started = True
+        for index in range(len(self.map_grid.objects)):
+            self._start_panel(index)
         if self.workspace_service is not None and self.workspace_poller is None:
             self.workspace_poller = pn.state.add_periodic_callback(self.sync_workspace, period=500)
             if pn.state.curdoc and pn.state.curdoc.session_context:
@@ -1103,11 +1260,28 @@ class WeatherDesk:
         if self.workspace_poller:
             self.workspace_poller.stop()
 
+    def _live_sources_metadata(self):
+        """Métadonnées des couches de chaque panneau, avec son numéro de panneau."""
+        entries = []
+        for index, live in enumerate(self.live_panels):
+            entries.extend({**entry, "panel": index + 1} for entry in live.metadata())
+        return entries
+
+    def _live_artifacts(self):
+        result = {}
+        for index, live in enumerate(self.live_panels):
+            for name, content in live.artifacts().items():
+                if index == 0:
+                    result[name] = content
+                else:
+                    result[f"live/panel-{index + 1}/{name[len('live/'):]}"] = content
+        return result
+
     def snapshot(self):
         errors = [source.error for source in self.sources if source.error]
         if errors:
             raise ValueError("Corriger les images invalides avant l'export.")
-        if self.live.has_unresolved_selection:
+        if any(live.has_unresolved_selection for live in self.live_panels):
             raise ValueError(
                 "Export suspendu : attendre le chargement du modèle correspondant à la sélection."
             )
@@ -1132,7 +1306,8 @@ class WeatherDesk:
             "created_at_utc": self.created,
             "exported_at_utc": utc_now(),
             "analysis": fields,
-            "sources": [source.metadata() for source in self.sources] + self.live.metadata(),
+            "sources": [source.metadata() for source in self.sources]
+            + self._live_sources_metadata(),
             "map_view": {
                 "crs": PROJECTIONS[self.projection][1],
                 "projection": self.projection,
@@ -1172,7 +1347,7 @@ class WeatherDesk:
                 manifest,
                 annotations,
                 {source.key: source.normalized for source in self.sources if source.normalized},
-                self.live.artifacts(),
+                self._live_artifacts(),
             )
         if kind == "md":
             return BytesIO(render_bulletin(manifest, annotations).encode())
@@ -1198,7 +1373,7 @@ class WeatherDesk:
             target = self.map_grid.get_root()
             filename = "weather-desk-composition.png"
         title = "Weather Desk — " + (self.fields["zone"].value or "Analyse météo")
-        metadata = self.live.metadata()
+        metadata = self._live_sources_metadata()
         legend_parts = []
         attributions = ["Natural Earth 1:110m (domaine public)"]
         for source in metadata:
