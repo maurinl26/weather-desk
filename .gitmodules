@@ -1,0 +1,3 @@
+[submodule "wxr-shared"]
+	path = wxr-shared
+	url = git@github.com:maurinl26/wxr-shared.git
