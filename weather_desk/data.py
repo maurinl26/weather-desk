@@ -111,6 +111,33 @@ WAVE_FIELDS = {
 }
 
 
+# Courants de surface océaniques (Copernicus Marine / CMEMS). Catalogue séparé
+# comme WAVE_FIELDS : la source, le format (NetCDF, pas GRIB), la résolution
+# (0.083° global, ~8 km) et le cycle de production (quotidien, échéances 6 h)
+# diffèrent de l'atmosphère IFS. Courant total de surface : composantes
+# (uo, vo) East/North du produit GLOBAL_ANALYSISFORECAST_PHY_001_024 —
+# la vitesse affichée est la norme du vecteur, la convention directionnelle
+# reste « vers où va le courant » (heading), contrairement au vent météo qui
+# pointe d'où il vient. Le SDK officiel `copernicusmarine` exige un compte
+# gratuit (https://data.marine.copernicus.eu/register) — jeton acceptable au
+# même titre que celui d'AROME ; l'absence d'identifiants ne doit pas
+# empêcher IFS/houle/satellite.
+CMEMS_CURRENT_DATASET = "cmems_mod_glo_phy-cur_anfc_0.083deg_PT6H-i"
+CMEMS_SIGNUP_URL = "https://data.marine.copernicus.eu/register"
+CURRENT_FIELDS = {
+    "currents": FieldSpec(
+        "currents",
+        "Courants de surface (norme)",
+        ("uo", "vo"),
+        "sfc",
+        None,
+        "m/s",
+        0.25,
+        color="#5390d9",
+    ),
+}
+
+
 def iso(stamp: datetime) -> str:
     return stamp.replace(tzinfo=UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -510,8 +537,10 @@ def contours(lon, lat, values, interval: float) -> dict:
     y = EARTH_RADIUS * np.log(np.tan(np.pi / 4 + np.deg2rad(lat) / 2))
     generator = contourpy.contour_generator(x=x, y=y, z=values, name="serial")
     data = {"xs": [], "ys": [], "level": []}
-    first = math.ceil(float(np.min(values)) / interval) * interval
-    for level in np.arange(first, float(np.max(values)) + 0.001, interval):
+    # Courants CMEMS : masques côtiers en NaN — nan-min/max garde les isolignes
+    # utilisables ; sur les GRIB IFS (toujours finis) le résultat est inchangé.
+    first = math.ceil(float(np.nanmin(values)) / interval) * interval
+    for level in np.arange(first, float(np.nanmax(values)) + 0.001, interval):
         for line in generator.lines(level):
             # Coordinates remain projected on the map; no screen-sized figure to recompute on zoom.
             data["xs"].append(line[:, 0].tolist())
@@ -584,6 +613,116 @@ class WaveFrame:
             },
             "attribution": "ECMWF Open Data - CC BY 4.0",
             "provider": "https://data.ecmwf.int/forecasts/",
+        }
+
+
+def cmems_currents_netcdf(valid_time: str) -> bytes:
+    """Télécharge uo/vo de surface sur DOMAIN via le SDK officiel Copernicus Marine.
+
+    Requiert un compte CMEMS gratuit (COPERNICUSMARINE_USERNAME/PASSWORD ou
+    configuration ~/.copernicusmarine du `copernicusmarine login`).
+    """
+    import copernicusmarine
+
+    stamp = parse_time(valid_time)
+    with TemporaryDirectory(prefix="weather-desk-cmems-") as folder:
+        output = str(Path(folder) / "currents.nc")
+        copernicusmarine.subset(
+            dataset_id=CMEMS_CURRENT_DATASET,
+            variables=["uo", "vo"],
+            minimum_longitude=DOMAIN[0],
+            maximum_longitude=DOMAIN[2],
+            minimum_latitude=DOMAIN[1],
+            maximum_latitude=DOMAIN[3],
+            start_datetime=stamp.strftime("%Y-%m-%dT%H:%M:%S"),
+            end_datetime=stamp.strftime("%Y-%m-%dT%H:%M:%S"),
+            output_filename=output,
+            overwrite=True,
+        )
+        return Path(output).read_bytes()
+
+
+def decode_current_netcdf(content: bytes, valid_time: str):
+    """Décode un sous-ensemble NetCDF CMEMS (uo, vo) en norme du courant.
+
+    Retourne (lon, lat, speed). Les cellules terre/hors couverture restent NaN :
+    contrairement aux GRIB IFS, un champ océanique global n'est jamais
+    complètement fini sur l'emprise Atlantique/Europe.
+    """
+    import xarray as xr
+
+    with xr.open_dataset(BytesIO(content), engine="h5netcdf") as dataset:
+        missing = {"uo", "vo"} - set(dataset.data_vars)
+        if missing:
+            raise ValueError(f"Variables courants absentes du NetCDF : {sorted(missing)}")
+        units = {name: str(dataset[name].attrs.get("units", "")) for name in ("uo", "vo")}
+        if any(value not in {"m s-1", "m/s", "m s**-1"} for value in units.values()):
+            raise ValueError(f"Unités NetCDF inattendues : {units}")
+        dataset = dataset[["uo", "vo"]]
+        if "time" in dataset.dims:
+            stamps = dataset["time"].astype("datetime64[ns]").to_numpy()
+            wanted = np.datetime64(parse_time(valid_time).strftime("%Y-%m-%dT%H:%M:%S"))
+            if wanted not in stamps:
+                raise ValueError("Échéance absente du NetCDF courants.")
+            dataset = dataset.sel(time=[wanted])
+        dataset = dataset.squeeze()
+        if "depth" in dataset.dims:
+            dataset = dataset.sel(depth=[float(dataset["depth"].min())])
+            dataset = dataset.squeeze()
+        lon = np.asarray(dataset["longitude"], dtype=float)
+        lat = np.asarray(dataset["latitude"], dtype=float)
+        uo = np.asarray(dataset["uo"].squeeze(), dtype=float)
+        vo = np.asarray(dataset["vo"].squeeze(), dtype=float)
+        if uo.shape != vo.shape or uo.shape != (lat.size, lon.size):
+            raise ValueError("Grille NetCDF courants incohérente.")
+        ix, iy = np.argsort(lon), np.argsort(lat)
+        lon, lat = lon[ix], lat[iy]
+        uo, vo = uo[np.ix_(iy, ix)], vo[np.ix_(iy, ix)]
+        west, south, east, north = DOMAIN
+        ix, iy = (
+            np.where((lon >= west) & (lon <= east))[0],
+            np.where((lat >= south) & (lat <= north))[0],
+        )
+        if not ix.size or not iy.size:
+            raise ValueError("NetCDF courants hors du domaine de travail.")
+        lon, lat = lon[ix], lat[iy]
+        speed = np.hypot(uo, vo)[np.ix_(iy, ix)]
+        if not np.isfinite(speed).any() or np.isfinite(speed).mean() < 0.5:
+            raise ValueError("Couverture courants insuffisante sur le domaine.")
+        return lon, lat, speed
+
+
+@dataclass(frozen=True)
+class CurrentsFrame:
+    valid_time: str
+    fields: dict[str, dict]
+    netcdf: bytes
+
+    def metadata(self):
+        field_metadata = {
+            key: {"title": CURRENT_FIELDS[key].title, "units": CURRENT_FIELDS[key].units}
+            for key in self.fields
+        }
+        return {
+            "frame_id": f"cmems-currents/{self.valid_time}",
+            "source": "Copernicus Marine GLOBAL_ANALYSISFORECAST_PHY_001_024 — courants de surface",
+            "run": None,
+            "step_hours": 6,
+            "valid_time": self.valid_time,
+            "metadata_status": "netcdf_verified",
+            "georeferenced": True,
+            "crs": "EPSG:3857",
+            "bbox": BBOX,
+            "kind": "netcdf_contours",
+            "parameters": field_metadata,
+            "artifacts": {"live/cmems-currents.nc": {"sha256": checksum(self.netcdf)}},
+            "attribution": "Copernicus Marine Service (CMEMS) — licence gratuite",
+            "provider": f"https://data.marine.copernicus.eu ({CMEMS_CURRENT_DATASET})",
+            "notes": (
+                "Courant total de surface 0.083° (~8 km), norme du vecteur (uo, vo), "
+                "convention directionnelle « vers où va le courant » ; les masques "
+                "côtiers (NaN) sont ignorés par les isolignes."
+            ),
         }
 
 
@@ -793,6 +932,35 @@ class WeatherData:
             lon, lat, values = decoded[WAVE_FIELDS[field_id].parameters[0]]
             fields[field_id] = contours(lon, lat, values, WAVE_FIELDS[field_id].interval)
         return WaveFrame(run, step, fields, gribs)
+
+    @lru_cache(maxsize=16)
+    def currents(self, valid_time: str) -> CurrentsFrame:
+        """Courants de surface CMEMS — même mécanique que model()/wave(), mais
+        NetCDF et non GRIB, et piloté par l'échéance (échéances 6 h) plutôt que
+        par un run : le produit est une analyse-prévision quotidienne dont le
+        run détaillé n'est pas exposé de façon stable. cf. CURRENT_FIELDS."""
+
+        def acquire():
+            try:
+                return cmems_currents_netcdf(valid_time)
+            except Exception as error:  # noqa: BLE001 - message actionnable
+                if not (
+                    os.environ.get("COPERNICUSMARINE_USERNAME")
+                    and os.environ.get("COPERNICUSMARINE_PASSWORD")
+                ):
+                    raise ValueError(
+                        "Courants indisponibles : compte Copernicus Marine requis "
+                        f"(gratuit, {CMEMS_SIGNUP_URL} puis `copernicusmarine login` "
+                        "ou COPERNICUSMARINE_USERNAME/PASSWORD). Détail : " + str(error)
+                    ) from error
+                raise
+
+        content = self.cache.fetch(f"cmems-currents-v1/{valid_time}", acquire)
+        lon, lat, speed = decode_current_netcdf(content, valid_time)
+        fields = {
+            "currents": contours(lon, lat, speed, CURRENT_FIELDS["currents"].interval)
+        }
+        return CurrentsFrame(valid_time, fields, content)
 
 
 DATA = WeatherData(DiskCache(Path(__file__).resolve().parents[1] / "data" / "cache"))
