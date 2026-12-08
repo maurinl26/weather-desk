@@ -274,8 +274,12 @@ def test_bokeh_document_builds():
     desk.layout.value = "6"
     assert len(desk.map_grid.objects) == 6
     assert desk.map_grid.ncols == 3
-    assert all(plot.x_range is desk.map.x_range for plot in desk.maps)
-    assert all(plot.y_range is desk.map.y_range for plot in desk.maps)
+    # Chaque carte a ses propres ranges (caméra déliable), mais synchronisées
+    # par défaut : mêmes bornes au repos.
+    assert all(plot.x_range.start == desk.map.x_range.start for plot in desk.maps)
+    assert all(plot.y_range.end == desk.map.y_range.end for plot in desk.maps)
+    desk.map.x_range.start += 100_000
+    assert all(plot.x_range.start == desk.map.x_range.start for plot in desk.maps)
     document = Document()
     desk.view.server_doc(document)
     issues = check_integrity(list(document.models))
