@@ -1,4 +1,4 @@
-# Weather Desk — spécification produit 2026
+# Weather Desk - spécification produit 2026
 
 État : spécification de référence pour la refonte du poste synoptique.
 
@@ -25,7 +25,7 @@ La première cible est l’écran physiquement relié au Mac mini. L’applicati
 - **Satellite** : catalogue EUMETSAT EUMETView WMS. WV6.2 reste le produit initial; sélectionner d’autres couches compatibles et utiliser les heures/cadences de leurs métadonnées.
 - **Modèles** : conserver l’ingestion GRIB directe déjà utilisée par IFS/ECMWF Open Data. Aucun Open-Meteo.
 - **AROME** : adaptateur prévu sur l’API ciblée officielle de Météo-France. Son service WCS permet de demander des couvertures GRIB avec paramètre, niveau, échéance et emprise choisis; l’accès nécessite un compte et un jeton OAuth2 configuré côté serveur. Le catalogue réel doit déterminer les champs et échéances disponibles, et l’absence de jeton ne doit pas empêcher l’usage d’IFS ou du satellite. Sources : [fiche de l’API AROME](https://www.data.gouv.fr/dataservices/api-modele-arome) et [documentation WCS Météo-France](https://confluence-meteofrance.atlassian.net/wiki/spaces/OpenDataMeteoFrance/pages/854032416/API%2BCibl%2Be%2BMod%2Bles).
-- **Champs** : sélectionner dans un catalogue typé selon disponibilité réelle : nom lisible, paramètre/niveau, unité, source, run, validité et emprise. Les champs initiaux restent ceux déjà traités (MSL et GH500); température 2 m, précipitations et vent sont ajoutés si les GRIB et l’adaptateur les prennent en charge.
+- **Champs** : sélectionner dans un catalogue typé selon disponibilité réelle : nom lisible, paramètre/niveau, unité, source, run, validité et emprise. Les champs initiaux restent ceux déjà traités (MSL et GH500); température 2 m, précipitations et vent sont ajoutés si les GRIB et l’adaptateur les prennent en charge. **Houle (08/12/2026)** : `swh`/`mwd`/`mwp` ajoutés via le flux ECMWF `stream="wave"`, catalogue séparé (`WAVE_FIELDS`) car ce flux ne tourne qu'à 00/12 UTC (2 cycles/jour, contre 4 pour l'atmosphère) — ne pas mélanger un champ houle et un champ atmosphérique dans le même panneau sans résoudre leurs runs séparément.
 - Téléchargement, décodage, reprojection et calcul des isolignes restent côté serveur. Le navigateur reçoit des images géoréférencées, des vecteurs et des métadonnées.
 
 ### Contrôle par prompts et MCP
@@ -44,7 +44,7 @@ La première cible est l’écran physiquement relié au Mac mini. L’applicati
 - Prototyper une capture navigateur fidèle (rendu WebGL et tuiles de fond). Si les restrictions du navigateur empêchent une capture exacte, utiliser une capture Playwright côté serveur.
 - L’utilisateur télécharge l’image. La publication directe sur Instagram est hors périmètre.
 
-### Galerne Routing — dernière étape
+### Galerne Routing - dernière étape
 
 Après les fonctionnalités 1 à 6 ci-dessus, intégrer via un adaptateur serveur la position du navire et sa route calculée. Vérifier le contrat réel, l’authentification, les coordonnées, horodatages et fraîcheur des réponses avant de coder l’adaptateur. Afficher cette couche comme overlay; une erreur de l’API ne bloque pas la météo.
 

@@ -15,7 +15,7 @@ from mcp.types import ToolAnnotations
 from wxr_agent.mcp_http import BearerTokenMiddleware
 
 from weather_desk.cartography import PROJECTIONS
-from weather_desk.data import DATA, MODEL_FIELDS
+from weather_desk.data import DATA, MODEL_FIELDS, WAVE_FIELDS
 from weather_desk.temporal import ifs_run_candidates, resolve_ifs_time
 from weather_desk.workspace import SQLiteWorkspaceRepository, WorkspaceService
 
@@ -88,11 +88,21 @@ def get_catalogue() -> dict:
                 "title": "ECMWF IFS",
                 "latest_run": DATA.latest_run(),
                 "available_steps_hours": list(range(0, 73, 3)),
-            }
+            },
+            {
+                "id": "ifs-wave",
+                "title": "ECMWF HRES wave (houle)",
+                "latest_run": DATA.latest_wave_run(),
+                "available_steps_hours": list(range(0, 73, 3)),
+            },
         ],
         "fields": [
             {"id": key, "title": value.title, "units": value.units}
             for key, value in MODEL_FIELDS.items()
+        ],
+        "wave_fields": [
+            {"id": key, "title": value.title, "units": value.units}
+            for key, value in WAVE_FIELDS.items()
         ],
         "layouts": ["auto", "1", "2-horizontal", "2-vertical", "4", "6"],
         "projections": list(PROJECTIONS),

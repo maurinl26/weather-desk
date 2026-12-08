@@ -88,6 +88,23 @@ MODEL_FIELDS = {
     ),
 }
 
+# Houle (ECMWF HRES wave, stream="wave") — catalogue séparé de MODEL_FIELDS :
+# le flux vagues ne tourne qu'à 00/12 UTC (2 cycles/jour), contre 4 pour
+# l'atmosphère (00/06/12/18 UTC). Mélanger les deux dans un même appel à
+# model() produirait un run incohérent pour l'un des deux flux — cf.
+# WeatherData.wave(), qui résout son propre run via latest_wave_run().
+WAVE_FIELDS = {
+    "swh": FieldSpec(
+        "swh", "Hauteur significative de houle", ("swh",), "sfc", None, "m", 0.5, color="#00b4d8"
+    ),
+    "mwd": FieldSpec(
+        "mwd", "Direction moyenne de houle", ("mwd",), "sfc", None, "°", 30, color="#48cae4"
+    ),
+    "mwp": FieldSpec(
+        "mwp", "Période moyenne de houle", ("mwp",), "sfc", None, "s", 2, color="#90e0ef"
+    ),
+}
+
 
 def iso(stamp: datetime) -> str:
     return stamp.replace(tzinfo=UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -347,7 +364,7 @@ class SatelliteFrame:
     def metadata(self):
         return {
             "frame_id": f"{self.product_id}/{self.valid_time}",
-            "source": f"EUMETSAT EUMETView — {self.product_title}",
+            "source": f"EUMETSAT EUMETView - {self.product_title}",
             "product": self.product_id,
             "run": None,
             "valid_time": self.valid_time,
@@ -407,6 +424,9 @@ def decode_field(content: bytes, parameter: str, run: str, step: int):
             "tp": {"m"},
             "10u": {"m s**-1", "m s-1"},
             "10v": {"m s**-1", "m s-1"},
+            "swh": {"m"},
+            "mwd": {"Degree true", "deg", "degrees"},
+            "mwp": {"s"},
         }
         if parameter not in expected_units or units not in expected_units[parameter]:
             raise ValueError(f"Unité GRIB inattendue : {units}")
@@ -482,7 +502,39 @@ class ModelFrame:
             "artifacts": {
                 f"live/ifs-{p}.grib2": {"sha256": checksum(b)} for p, b in self.gribs.items()
             },
-            "attribution": "ECMWF Open Data — CC BY 4.0",
+            "attribution": "ECMWF Open Data - CC BY 4.0",
+            "provider": "https://data.ecmwf.int/forecasts/",
+        }
+
+
+@dataclass(frozen=True)
+class WaveFrame:
+    run: str
+    step: int
+    fields: dict[str, dict]
+    gribs: dict[str, bytes]
+
+    def metadata(self):
+        field_metadata = {
+            key: {"title": WAVE_FIELDS[key].title, "units": WAVE_FIELDS[key].units}
+            for key in self.fields
+        }
+        return {
+            "frame_id": f"ifs-wave/{self.run}/{self.step}",
+            "source": "ECMWF HRES wave Open Data 0.25°",
+            "run": self.run,
+            "step_hours": self.step,
+            "valid_time": iso(parse_time(self.run) + timedelta(hours=self.step)),
+            "metadata_status": "grib_verified",
+            "georeferenced": True,
+            "crs": "EPSG:3857",
+            "bbox": BBOX,
+            "kind": "grib_contours",
+            "parameters": field_metadata,
+            "artifacts": {
+                f"live/ifs-wave-{p}.grib2": {"sha256": checksum(b)} for p, b in self.gribs.items()
+            },
+            "attribution": "ECMWF Open Data - CC BY 4.0",
             "provider": "https://data.ecmwf.int/forecasts/",
         }
 
@@ -553,6 +605,21 @@ class WeatherData:
 
         return self.cache.fetch("ifs-latest-v1", acquire, ttl=900).decode()
 
+    def latest_wave_run(self) -> str:
+        """Dernier run du flux vagues (00/12 UTC seulement — 2 cycles/jour,
+        contre 4 pour l'atmosphère). Résolu séparément de latest_run() :
+        demander la houle au run atmosphérique le plus récent échouerait un
+        cycle sur deux (06h/18h n'existent pas pour stream="wave")."""
+
+        def acquire():
+            client = ecmwf_client()
+            try:
+                return iso(client.latest(type="fc", stream="wave", step=0)).encode()
+            finally:
+                client.session.close()
+
+        return self.cache.fetch("ifs-wave-latest-v1", acquire, ttl=900).decode()
+
     @lru_cache(maxsize=16)
     def model(
         self, run: str, step: int, selected_fields: tuple[str, ...] = ("msl", "gh500")
@@ -619,6 +686,60 @@ class WeatherData:
             gribs,
             fields,
         )
+
+    @lru_cache(maxsize=16)
+    def wave(
+        self, run: str, step: int, selected_fields: tuple[str, ...] = ("swh",)
+    ) -> WaveFrame:
+        """Houle ECMWF HRES (stream="wave") — même mécanique que model(),
+        catalogue WAVE_FIELDS et flux séparés (cf. latest_wave_run())."""
+        if step not in range(0, 73, 3):
+            raise ValueError("Échéance houle limitée à 0–72 h par pas de 3 h.")
+        if not selected_fields or any(field not in WAVE_FIELDS for field in selected_fields):
+            raise ValueError("Champ houle inconnu ou aucune sélection.")
+        selected_fields = tuple(dict.fromkeys(selected_fields))
+        stamp = parse_time(run)
+        parameters = tuple(
+            dict.fromkeys(
+                parameter
+                for field_id in selected_fields
+                for parameter in WAVE_FIELDS[field_id].parameters
+            )
+        )
+        gribs, decoded = {}, {}
+        for parameter in parameters:
+
+            def acquire(parameter=parameter):
+                client = ecmwf_client()
+                try:
+                    with TemporaryDirectory(prefix="weather-desk-wave-") as folder:
+                        target = Path(folder) / "field.grib2"
+                        client.retrieve(
+                            date=stamp.strftime("%Y%m%d"),
+                            time=stamp.hour,
+                            type="fc",
+                            stream="wave",
+                            step=step,
+                            param=parameter,
+                            levtype="sfc",
+                            target=str(target),
+                        )
+                        data = target.read_bytes()
+                        decode_field(data, parameter, run, step)
+                        return data
+                finally:
+                    client.session.close()
+
+            content = self.cache.fetch(f"ifs-wave-v1/{run}/{step}/{parameter}", acquire)
+            gribs[parameter] = content
+            lon, lat, values = decode_field(content, parameter, run, step)
+            decoded[parameter] = (lon, lat, values)
+
+        fields = {}
+        for field_id in selected_fields:
+            lon, lat, values = decoded[WAVE_FIELDS[field_id].parameters[0]]
+            fields[field_id] = contours(lon, lat, values, WAVE_FIELDS[field_id].interval)
+        return WaveFrame(run, step, fields, gribs)
 
 
 DATA = WeatherData(DiskCache(Path(__file__).resolve().parents[1] / "data" / "cache"))

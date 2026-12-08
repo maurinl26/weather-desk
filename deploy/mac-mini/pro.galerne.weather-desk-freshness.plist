@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pro.galerne.weather-desk-freshness</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/env</string>
+		<string>PYTHONPATH=/Users/loicmaurin/weather-desk</string>
+		<string>/Users/loicmaurin/weather-desk/.venv/bin/python</string>
+		<string>/Users/loicmaurin/weather-desk/scripts/check_freshness.py</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>1800</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>/Users/loicmaurin/Library/Logs/weather-desk-freshness.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/loicmaurin/Library/Logs/weather-desk-freshness.log</string>
+</dict>
+</plist>
