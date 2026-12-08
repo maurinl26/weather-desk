@@ -68,6 +68,7 @@ def test_failure_of_one_panel_does_not_block_the_other():
         fields={"msl": {"xs": [[0, 10]], "ys": [[0, 20]], "level": [1000]}},
         msl={"xs": [[0, 10]], "ys": [[0, 20]], "level": [1000]},
         gh={"xs": [], "ys": [], "level": []},
+        wind=None,
         metadata=lambda: {"valid_time": "2026-10-02T18:00:00Z"},
     )
     working.apply_model(frame)
@@ -152,6 +153,7 @@ def test_panel_failure_keeps_other_panel_displayable_in_manifest(tmp_path):
         fields={"msl": {"xs": [[0, 10]], "ys": [[0, 20]], "level": [1000]}},
         msl={"xs": [[0, 10]], "ys": [[0, 20]], "level": [1000]},
         gh={"xs": [], "ys": [], "level": []},
+        wind=None,
         metadata=lambda: {"valid_time": "2026-10-02T18:00:00Z", "kind": "model"},
     )
     working.apply_model(frame)
